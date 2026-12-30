@@ -8,39 +8,184 @@ struct Prompt: Codable {
     let text: String
     var password: String? = nil
     var shop: Int? = nil
+    /// The theme that plays while the prompt is open.
+    var music: Int? = nil
+    /// Going back abandons the rest of the script.
+    var cancellable = false
+    var canGoBack: Bool { cancellable || password != nil }
 }
 
 struct Script: Codable {
-    let tile, mask, state, end: Int
+    let mask, state, end: Int
     var index: Int
+
+    // An event packs its tile, its commands and the state that decides which of them run.
+    static func state(of event: Int) -> Int { event >> 25 & 15 }
+    static func commands(in event: Int) -> Range<Int> {
+        let start = (event >> 10) & 511
+        let count = (event >> 19) & 63
+        return start..<(start + count)
+    }
+
+    func matches(_ condition: Int) -> Bool {
+        let keys = condition & 0xf000
+        guard keys == 0 || keys == mask & 0xf000, condition & mask != 0 else { return false }
+        if state == 0 { return condition & 0x1ff0000 == 0 }
+        return condition.has(1 << (15 + state))
+    }
+}
+
+/// A destination map. Position 0 is the map's own spawn point.
+struct Exit: Codable {
+    var map = "junction.bsp"
+    var position = 0
+    var summary = false
+}
+
+/// Play time in milliseconds and moves. The totals leave out the current sector.
+struct Record: Codable {
+    var time = 0
+    var totalTime = 0
+    var totalMoves = 0
+
+    static func format(_ time: Int) -> String {
+        let seconds = time / 1000
+        return String(format: "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    }
+}
+
+extension KeyedDecodingContainer {
+    /// Saves from earlier versions have no record.
+    func decode(_ type: Record.Type, forKey key: Key) throws -> Record {
+        try decodeIfPresent(type, forKey: key) ?? Record()
+    }
 }
 
 struct Session: Codable {
     var player = Player()
     var map = "intro.bsp"
     var world: Level
-    var previous: [String: Level] = [:]
     var scripts: [Script] = []
-    var prompt: Prompt?
+    var prompts: [Prompt] = []
     var message = ""
+    /// A lasting message set by the map.
+    var status = ""
     var delay = 0
-    var completed = Set<String>()
+    // Work that waits until scripts and prompts are finished.
+    var arrival: Int?
+    var exit: Exit?
+    var monstersTurn = false
+    // Where to go after dying.
+    var checkpoint = Player()
+    var retreat = Exit()
+    var nextRetreat: Exit?
+    // Level IDs for the final rank.
+    var completed = Set<Int>()
+    var cleared = Set<Int>()
+    var explored = Set<Int>()
+    var deaths = 0
+    var record = Record()
+    var scene: Chapter?
+
+    var prompt: Prompt? { prompts.first }
+    /// Whether scripts can run.
+    var free: Bool { scene == nil && prompts.isEmpty && delay == 0 }
+    var ready: Bool { free && player.alive }
+
+    mutating func stopScripts() {
+        scripts = []
+        prompts = []
+        delay = 0
+    }
 
     var valid: Bool {
-        guard (0..<1024).contains(player.tile), (0..<4).contains(player.direction),
-              (0..<12).contains(player.weapon), player.ammo.count == 6, player.items.count == 5,
-              world.blocks.count == 1024, world.planes.count == 2048,
+        for player in [player, checkpoint] {
+            guard (0..<1024).contains(player.tile), (0..<4).contains(player.direction),
+                  (0..<12).contains(player.weapon), player.ammo.count == 6, player.items.count == 5 else { return false }
+        }
+        guard world.blocks.count == 1024, world.planes.count == 2048,
+              world.barriers.values.joined().allSatisfy({ world.walls.indices.contains($0) }),
+              world.visited.allSatisfy({ (0..<1024).contains($0) }),
+              world.portalMonster.map({ world.things.indices.contains($0) }) != false,
+              world.couplings.keys.allSatisfy({ world.things.indices.contains($0) }),
+              world.events.values.allSatisfy({ Script.commands(in: $0).upperBound <= world.commands.count }),
               scripts.allSatisfy({ $0.index >= 0 && $0.index <= $0.end && $0.end <= world.commands.count }),
-              prompt?.shop.map({ Game.prices.indices.contains($0) }) != false else { return false }
-        return ([world] + previous.values).allSatisfy { level in
-            level.blocks.count == 1024 && level.planes.count == 2048 &&
-            level.visited.allSatisfy { (0..<1024).contains($0) } &&
-            level.portalMonster.map { level.things.indices.contains($0) } != false &&
-            level.things.allSatisfy { thing in
-                guard thing.stats != nil else { return true }
-                return (0...1).contains(thing.attackIndex) &&
-                    thing.definition.map { Stats.monsters.indices.contains($0.subtype) } == true
-            }
+              prompts.allSatisfy({ $0.shop.map { Game.prices.indices.contains($0) } != false }) else { return false }
+        return world.things.allSatisfy { thing in
+            guard thing.stats != nil else { return true }
+            return (0...1).contains(thing.attackIndex) &&
+                thing.definition.map { $0.type == Kind.monster && Species.all.indices.contains($0.subtype) } == true
+        }
+    }
+}
+
+/// Movement for the display to play back. The rules have already applied it.
+struct Motion {
+    /// How long moving one tile, turning, or opening a door takes, in milliseconds.
+    static let stepTime = 160
+
+    /// Where the camera started.
+    var camera: (position: Point, direction: Int)?
+    /// Doors that open (true) or close, by line.
+    var doors: [Int: Bool] = [:]
+    /// An attack that plays shot by shot. Its result waits for the last one.
+    var volley: Volley?
+    /// Sounds and effects that belong to a moment of this movement, in order.
+    var cues: [(time: Int, run: (Game) -> Void)] = []
+    /// Extra time for whatever has to be seen before the turn goes on.
+    var pause = 0
+    /// The turn also waits for the particles.
+    var lingers = false
+    /// Every position a monster passed, by thing.
+    var monsters: [Int: [Point]] = [:]
+
+    /// Whether the player is attacking.
+    var shot: Bool { volley != nil && volley?.attacker == nil }
+
+    var duration: Int {
+        let steps = monsters.values.map { $0.count - 1 }.max() ?? 0
+        let moves = max(steps, camera == nil && doors.isEmpty ? 0 : 1) * Self.stepTime
+        return max(moves, pause, volley?.duration ?? 0)
+    }
+
+    /// How much of the first step is left, from 1 to 0.
+    static func rest(at time: Int) -> Double { 1 - Double(max(0, min(time, stepTime))) / Double(stepTime) }
+
+    func position(of monster: Int, at time: Int) -> Point? {
+        guard let path = monsters[monster], let last = path.last else { return nil }
+        let step = max(0, time) / Self.stepTime
+        guard step + 1 < path.count else { return last }
+        let part = max(0, time) % Self.stepTime, start = path[step], end = path[step + 1]
+        return Point(x: start.x + (end.x - start.x) * part / Self.stepTime,
+                     y: start.y + (end.y - start.y) * part / Self.stepTime)
+    }
+}
+
+/// The shots of one attack, for the display. Times are in milliseconds from its start.
+struct Volley {
+    struct Shot {
+        /// When the attacker strikes the pose, and when the shot leaves and lands.
+        let start, launch, landing: Int
+        let from, to: Point
+    }
+
+    /// The thing that attacks, or nil for the player.
+    let attacker: Int?
+    /// The frame and length of the pose.
+    let frame, pose: Int
+    let missile: Missile?
+    var shots: [Shot] = []
+    var duration = 0
+
+    func posing(at time: Int) -> Bool { shots.contains { ($0.start..<$0.start + pose).contains(time) } }
+
+    /// The missiles in the air.
+    func missiles(at time: Int) -> [Thing] {
+        guard let sprite = missile?.sprite else { return [] }
+        return shots.filter { ($0.launch..<$0.landing).contains(time) }.map { shot in
+            let part = time - shot.launch, whole = shot.landing - shot.launch
+            return Thing(x: shot.from.x + (shot.to.x - shot.from.x) * part / whole,
+                         y: shot.from.y + (shot.to.y - shot.from.y) * part / whole, info: sprite)
         }
     }
 }
@@ -49,21 +194,48 @@ final class Game {
     let resources: Resources
     var session: Session
     var player: Player {
-        get { session.player }
-        set { session.player = newValue }
+        _read { yield session.player }
+        _modify { yield &session.player }
     }
     var world: Level {
-        get { session.world }
-        set { session.world = newValue }
+        _read { yield session.world }
+        _modify { yield &session.world }
+    }
+    var things: [Thing] {
+        _read { yield session.world.things }
+        _modify { yield &session.world.things }
+    }
+    var walls: [Wall] {
+        _read { yield session.world.walls }
+        _modify { yield &session.world.walls }
     }
     var play: (Int) -> Void = { _ in }
+    // Effects of the last action, for the renderer.
     var fired = false
     var hurt = false
-    var actorFrame: [Int: Int] = [:]
-    var effects: [Thing] = []
     var shake = false
-    var particles: UInt32?
+    var actorFrame: [Int: Int] = [:]
+    var effects: [Effect] = []
+    var particles: [Particle] = []
+    var motion = Motion()
+    /// The time in milliseconds, for effects and particles.
+    var clock: () -> Int = { 0 }
+    /// Stops after each movement so the display can play it. Call `settle` to go on.
+    var paced = false
+    /// What happens once the current movement ends.
+    var later: [(Game) -> Void] = []
+    var attacks: [Attack] = []
+    /// Things that are partly transparent, in quarters.
+    var fade: [Int: Int] = [:]
+    // State of the action being resolved.
     var abortMove = false
+    var skipTurn = false
+    var running = false
+    var debug = Debug()
+    /// Jumps and map changes since the player last did something.
+    var jumps = 0
+    /// Milliseconds until a monster makes a sound.
+    private var silence = 8000
 
     init(resources: Resources, saved: Session? = nil) throws {
         self.resources = resources
@@ -72,427 +244,259 @@ final class Game {
             session = saved
         } else {
             session = Session(world: try resources.level("intro.bsp"))
+            session.scene = .prologue
             spawn(0)
         }
     }
 
     func spawn(_ position: Int) {
+        silence = 8000
         player.tile = position == 0 ? world.spawn : position & 1023
-        player.direction = ((position == 0 ? world.direction : position >> 10) + 32) / 64 & 3
-        visit()
+        player.direction = Point.direction(position == 0 ? world.direction : position >> 10)
+        player.moves = 0
+        player.gained = 0
+        player.berserk = 0
+        player.notes = []
+        if player.disabled != 0 { player.restoreWeapons() }
+        session.checkpoint = player
+        session.retreat = session.nextRetreat ?? Exit()
+        session.nextRetreat = nil
+        if world.id == 2 { revealMap() } else { visit() }
         trigger(player.tile, 0x40f | facing)
+        settle()
+    }
+
+    /// Restarts from the state in which the player entered the sector.
+    func retry(atJunction: Bool) {
+        endRecord()
+        let exit = atJunction ? session.retreat : Exit(map: session.map)
+        player = session.checkpoint
+        begin()
+        session.nextRetreat = session.retreat
+        changeMap(exit)
+    }
+
+    /// Adds the time and moves in this sector to the totals.
+    func endRecord() {
+        session.record.totalTime += session.record.time
+        session.record.totalMoves += player.moves
+        session.record.time = 0
+        player.moves = 0
+    }
+
+    func finishScene() {
+        session.scene = nil
+        resume()
+    }
+
+    /// Lets a random active monster make a sound once in a while.
+    func idle(_ elapsed: Int) {
+        silence -= elapsed
+        guard silence <= 0, session.ready else { return }
+        let types = things.filter(\.awake).compactMap(\.breed)
+        guard let type = types.randomElement() else { return }
+        silence = 6000 + max(0, roll() * 64 - 1000 * types.count)
+        if let sound = Species.all[type].idle { play(sound) }
     }
 
     var facing: Int { [0x20000000, 0x10000000, 0x80000000, 0x40000000][player.direction] }
+    /// The center of the player's tile, and the way to the next one.
+    var here: Point { .center(player.tile) }
+    var ahead: Point { Point.directions[player.direction] * 64 }
 
-    func neighbor(_ tile: Int, _ direction: Int) -> Int? {
-        let x = tile % 32 + [1, 0, -1, 0][direction]
-        let y = tile / 32 + [0, -1, 0, 1][direction]
-        guard (0..<32).contains(x), (0..<32).contains(y) else { return nil }
-        return y * 32 + x
-    }
-
-    func visit() {
-        for y in max(0, player.tile / 32 - 1)...min(31, player.tile / 32 + 1) {
-            for x in max(0, player.tile % 32 - 1)...min(31, player.tile % 32 + 1) {
-                let tile = y * 32 + x
-                if tile == player.tile || world.blocks[tile] & 2 == 0 {
-                    world.visited.insert(tile)
-                }
-            }
-        }
-    }
-
-    func wall(at tile: Int) -> Int? {
-        world.walls.firstIndex {
-            $0.tile == tile && ($0.door || resources.definitions[305 + $0.texture] != nil)
-        }
-    }
-
-    func blocked(_ tile: Int) -> Bool {
-        if let index = wall(at: tile) { return !world.walls[index].open }
-        return world.blocks[tile] & 1 != 0
-    }
-
-    func occupied(_ tile: Int) -> Bool {
-        blocked(tile) || world.things.contains { $0.tile == tile && $0.solid }
-    }
-
-    func act(_ action: Action) {
-        guard session.prompt == nil, session.delay == 0, player.stats.health > 0 else { return }
+    /// Clears what the last action left on screen.
+    func begin() {
+        jumps = 0
         session.message = ""
         clearEffects()
-        abortMove = false
-        let map = session.map
-        switch action {
-        case .left, .right:
-            player.direction = (player.direction + (action == .left ? 1 : 3)) % 4
-            trigger(player.tile, facing | 1024)
-            return
-        case .next, .previous:
-            player.changeWeapon(action == .next ? 1 : -1)
-            return
-        case .forward, .backward, .strafeLeft, .strafeRight:
-            let offset = action == .forward ? 0 : action == .backward ? 2 : action == .strafeLeft ? 1 : 3
-            let direction = (player.direction + offset) % 4
-            guard let target = neighbor(player.tile, direction), !occupied(target) else {
-                session.message = "Blocked"
-                return
-            }
-            let entry = [8, 4, 2, 1][direction]
-            let origin = player.tile
-            trigger(origin, (entry << 4) | 1024)
-            guard !abortMove, session.map == map, player.tile == origin, session.prompt == nil else { return }
-            player.tile = target
-            visit()
-            trigger(target, entry | facing | 1024)
-            if session.map == map, player.tile == target { collect() }
-        case .use:
-            guard use() else { return }
-        case .wait: break
-        }
-        if session.map == map, session.prompt == nil, session.delay == 0, player.stats.health > 0 { advance() }
     }
 
-    func collect() {
-        for index in world.things.indices {
-            let item = world.things[index]
-            guard item.tile == player.tile, !item.hidden, !item.dead, let def = item.definition else { continue }
-            let id = def.subtype
-            let amount = def.parameter
-            switch def.type {
-            case 3:
-                switch id {
-                case 20:
-                    guard player.stats.health < player.stats.maxHealth else { continue }
-                    player.stats.health = min(player.stats.maxHealth, player.stats.health + amount)
-                case 21:
-                    guard player.stats.armor < player.stats.maxArmor else { continue }
-                    player.stats.armor = min(player.stats.maxArmor, player.stats.armor + amount)
-                case 22, 23: player.credits += amount
-                case 24:
-                    guard amount < 4 else { continue }
-                    player.keys |= 1 << amount
-                default: continue
-                }
-            case 4:
-                guard (25...29).contains(id), player.items[id - 25] < 99 else { continue }
-                player.items[id - 25] += 1
-            case 5:
-                guard id < 9 else { continue }
-                if player.weapons & (1 << id) == 0 { player.weapon = id }
-                player.weapons |= 1 << id
-                let weapon = Weapon.all[id]
-                if weapon.cost > 0 { player.ammo[weapon.ammo] = min(99, player.ammo[weapon.ammo] + amount) }
-            case 6, 16:
-                guard id < 6, player.ammo[id] < 99 else { continue }
-                player.ammo[id] = min(99, player.ammo[id] + amount)
-            case 10, 11:
-                player.stats.hurt(def.type == 10 ? 1 : 10, def.type == 10 ? 2 : 10)
-                hurt = true
-                session.message = "It burns!"
-                continue
-            default: continue
-            }
-            world.things[index].hidden = true
-            session.message = "Got \(def.name)"
-            play(def.type == 5 ? 5057 : 5062)
-        }
-    }
-
-    func useItem(_ index: Int) {
-        guard player.items[index] > 0, session.prompt == nil, session.delay == 0 else { return }
-        clearEffects()
-        switch index {
-        case 0, 1:
-            let amount = resources.definitions.values.first { $0.type == 4 && $0.subtype == index + 25 }?.parameter ?? 10
-            player.stats.health = min(player.stats.maxHealth, player.stats.health + amount)
-        case 2:
-            player.stats.health = player.stats.maxHealth
-            player.stats.armor = player.stats.maxArmor
-        case 3: player.berserk += 31
-        case 4:
-            guard let tile = neighbor(player.tile, player.direction),
-                  let dog = world.things.firstIndex(where: { $0.tile == tile && $0.solid &&
-                      $0.definition?.type == 1 && $0.definition?.subtype == 1 }),
-                  let stats = world.things[dog].stats, let definition = world.things[dog].definition else {
-                session.message = "No dog within range"
-                return
-            }
-            player.weapons &= ~0xe00
-            player.weapon = 9 + min(2, max(0, (definition.parameter - 294) / 173))
-            player.weapons |= 1 << player.weapon
-            player.ammo[5] = stats.health
-            world.things[dog].hidden = true
-        default: return
-        }
-        player.items[index] -= 1
-        play(5062)
-        advance()
-    }
-
-    func use() -> Bool {
-        let map = session.map
-        var tile = player.tile
-        for distance in 1...8 {
-            guard let next = neighbor(tile, player.direction) else { break }
-            tile = next
-            if distance == 1, trigger(tile, 1280) { return false }
-            if blocked(tile) {
-                if let index = wall(at: tile), let def = resources.definitions[305 + world.walls[index].texture],
-                   def.type == 12, def.parameter & (1 << player.weapon) != 0, player.weapons != 0 {
-                    guard distance == 1 || player.current.range > 0 else { return false }
-                    guard player.ammo[player.current.ammo] >= player.current.cost else {
-                        session.message = "Out of ammo"
-                        return false
-                    }
-                    player.ammo[player.current.ammo] -= player.current.cost
-                    fired = true
-                    play(5044 + player.weapon)
-                    world.walls[index].flags |= 64
-                    player.gain(1)
-                    trigger(tile, 256)
-                    return true
-                }
-                if distance == 1, let index = wall(at: tile), world.walls[index].door {
-                    if world.walls[index].locked {
-                        session.message = "Locked"
-                        return false
-                    }
-                    world.walls[index].flags |= 64
-                    play(5063)
-                    return true
-                }
-                break
-            }
-            guard let index = world.things.firstIndex(where: {
-                $0.tile == tile && ($0.solid || (!$0.hidden && $0.definition?.type == 10))
-            }), let def = world.things[index].definition else { continue }
-            let weapon = player.current
-            guard player.weapons & (1 << player.weapon) != 0,
-                  def.type == 1 || (def.type == 10 && player.weapon == 1) ||
-                  (def.type == 12 && def.parameter & (1 << player.weapon) != 0) else { break }
-            guard distance == 1 || weapon.range > 0 else {
-                session.message = "Out of range"
-                return false
-            }
-            guard player.ammo[weapon.ammo] >= weapon.cost else {
-                session.message = "Out of ammo"
-                return false
-            }
-            player.ammo[weapon.ammo] -= weapon.cost
-            fired = true
-            play(5044 + player.weapon)
-            if var stats = world.things[index].stats {
-                let damage = weapon.attack(from: player.stats, to: &stats, distance: distance,
-                                           type: def.subtype, count: weapon.shots, berserk: player.berserk > 0)
-                world.things[index].stats = stats
-                world.things[index].active = true
-                session.message = damage == 0 ? "Miss" : "\(def.name) −\(damage)"
-                if stats.health == 0 {
-                    kill(index)
-                    session.message = "\(def.name) killed · +\(stats.experience) XP"
-                    if def.subtype == 12 { trigger(19 * 32 + 18, 256) }
-                    if def.subtype == 13 { trigger(31, 256) }
-                } else if damage > 0 { actorFrame[index] = 6 }
-                if session.map == map, damage > 0, player.weapon == 7 || player.weapon == 8 {
-                    blast(at: tile, damage: damage / 2, large: player.weapon == 8)
-                }
-            } else {
-                if def.type == 12 && def.subtype == 4 {
-                    let remainder = (world.couplingHealth[index] ?? 300) - weapon.maximum * weapon.shots
-                    world.couplingHealth[index] = remainder
-                    if remainder > 0 { return true }
-                    world.things[index].hidden = true
-                    if world.couplingHealth.values.filter({ $0 <= 0 }).count == 2 {
-                        world.portal = false
-                        for wall in world.walls.indices {
-                            let def = resources.definitions[305 + world.walls[wall].texture]
-                            if def?.type == 7 && def?.subtype == 3 {
-                                world.walls[wall].texture = 92
-                                trigger(world.walls[wall].tile, 256)
-                                if session.map != map { return true }
-                            } else if def?.type == 7 && def?.subtype == 4 {
-                                world.walls[wall].texture = 91
-                            }
-                        }
-                    }
-                }
-                world.things[index].hidden = true
-                if def.type == 12 && def.subtype == 1 {
-                    blast(at: tile, damage: Int.random(in: 5...28) * 2, large: false)
-                } else if def.type == 10 {
-                    effect(13, tile: tile)
-                }
-                player.gain(def.type == 10 ? 2 : 1)
-                trigger(tile, 256)
-            }
-            return true
-        }
-        session.message = "Nothing to use"
-        play(5065)
+    /// Counts a jump or a map change. Returns false, and stops the scripts, when they go round in circles.
+    func canJump() -> Bool {
+        jumps += 1
+        guard jumps > 64 else { return true }
+        interrupt()
         return false
     }
 
+    func interrupt() {
+        session.scripts = []
+        session.arrival = nil
+        session.exit = nil
+        say("Event loop interrupted")
+    }
+
+    func say(_ text: String) {
+        let lines = session.message.split(separator: "\n").suffix(4) + [Substring(text)]
+        session.message = lines.joined(separator: "\n")
+    }
+
+    /// Shows a page of text, or a store, once the current ones are closed.
+    func ask(_ text: String, password: String? = nil, shop: Int? = nil, music: Int? = nil,
+             cancellable: Bool = false) {
+        session.prompts.append(Prompt(text: text, password: password, shop: shop, music: music,
+                                      cancellable: cancellable))
+    }
+
+    func visit() {
+        let column = player.tile % 32, row = player.tile / 32
+        for y in max(0, row - 1)...min(31, row + 1) {
+            for x in max(0, column - 1)...min(31, column + 1) {
+                let tile = y * 32 + x
+                if tile == player.tile || world.blocks[tile] & 2 == 0 { world.visited.insert(tile) }
+            }
+        }
+    }
+
+    func revealMap() {
+        for index in walls.indices where !walls[index].flags.has(32) {
+            walls[index].flags.set(128)
+            if walls[index].texture == 7, let tile = walls[index].position.tile {
+                world.visited.insert(tile)
+            }
+        }
+        for index in things.indices { things[index].seen = true }
+    }
+
+    /// Looks around without drawing, since the display may not have shown this view yet.
+    func look() {
+        var view = Renderer(self)
+        view.drawScene()
+    }
+
+    /// Records what the renderer drew. Monsters wake up when the player sees them.
+    func see(walls lines: Set<Int>, things sprites: Set<Int>) {
+        for index in lines where !walls[index].flags.has(160) { walls[index].flags.set(128) }
+        var loudest = -1
+        for index in sprites {
+            if !things[index].seen { things[index].seen = true }
+            guard !debug.noclip, !debug.aiOff, things[index].asleep, let type = things[index].breed else { continue }
+            things[index].active = true
+            if !Species.all[type].sight.isEmpty { loudest = max(loudest, type) }
+        }
+        if loudest >= 0, let sound = Species.all[loudest].sight.randomElement() { play(sound) }
+    }
+
+    func remove(_ index: Int) {
+        things[index].hidden = true
+        things[index].linked = false
+    }
+
+    // MARK: Collision
+
+    enum Target: Equatable { case solid, player, wall(Int), thing(Int) }
+
+    /// Entity types that stop a trace, one bit per type.
+    enum Mask {
+        static let move = 0xf287
+        static let attack = 0x5687
+        static let monster = 0xff87
+        static let place = 0x3f87
+        static let facing = 0x1f6ff
+        static let burning = 0xc00
+        static let all = 0x1feff
+    }
+
+    func entity(_ target: Target) -> Entity? {
+        switch target {
+        case .solid, .player: return nil
+        case .wall(let index): return walls[index]
+        case .thing(let index): return things[index]
+        }
+    }
+
+    func definition(_ target: Target) -> Definition? { entity(target)?.definition }
+    func tile(_ target: Target) -> Int { entity(target)?.tile ?? player.tile }
+    func type(_ target: Target) -> Int {
+        switch target {
+        case .solid: return Kind.wall
+        case .player: return Kind.player
+        default: return entity(target)?.type ?? Kind.scenery
+        }
+    }
+
+    func occupants(_ tile: Int, _ mask: Int) -> [Target] {
+        guard world.blocks.indices.contains(tile) else { return [.solid] }
+        let barriers = world.barriers[tile] ?? []
+        if barriers.isEmpty && world.blocked(tile) { return [.solid] }
+        if mask.has(0x100) && tile == player.tile { return [.player] }
+        var targets: [Target] = []
+        for index in barriers.reversed() where walls[index].linked {
+            if let type = walls[index].type, mask.has(1 << type) { targets.append(.wall(index)) }
+        }
+        for index in world.linked(on: tile).reversed() {
+            if let type = things[index].type, mask.has(1 << type) { targets.append(.thing(index)) }
+        }
+        return targets
+    }
+
+    func free(_ point: Point, _ mask: Int) -> Bool {
+        point.tile.map { occupants($0, mask).isEmpty } ?? false
+    }
+
+    /// Lists everything in the way on a straight line, stopping at walls.
+    func trace(_ start: Point, _ end: Point, _ mask: Int, ignoring: Int? = nil) -> [Target] {
+        let dx = (end.x >> 6) - (start.x >> 6), dy = (end.y >> 6) - (start.y >> 6)
+        let step = Point(x: dx.signum(), y: dy.signum()) * 64
+        var hits: [Target] = []
+        for distance in 0...max(abs(dx), abs(dy)) {
+            guard let tile = (start + step * distance).tile else { return hits + [.solid] }
+            for target in occupants(tile, mask) where target != ignoring.map(Target.thing) {
+                if target == .solid || target == .player { return hits + [target] }
+                if case .thing(let index) = target, things[index].type == Kind.scenery || things[index].type == Kind.fence {
+                    // Fences and other scenery only block at their edge of the tile.
+                    if crosses(things[index], start, end) { return hits + [target] }
+                    continue
+                }
+                hits.append(target)
+                if hits.count == 8 { return hits }
+            }
+        }
+        return hits
+    }
+
+    private func crosses(_ fence: Thing, _ start: Point, _ end: Point) -> Bool {
+        func between(_ a: Int, _ edge: Int, _ b: Int) -> Bool { a <= edge && b > edge || a >= edge && b < edge }
+        guard fence.info.has(0x20000) else { return false }
+        if fence.info.has(0x180000) { return between(start.y, fence.y, end.y) }
+        return fence.info.has(0x600000) && between(start.x, fence.x, end.x)
+    }
+
+    /// The first thing in front of the player within three tiles.
+    var facingName: String? {
+        trace(here, here + ahead * 3, Mask.facing).first { !underfoot($0) }.flatMap(definition)?.name
+    }
+
+    func underfoot(_ target: Target) -> Bool {
+        guard case .thing(let index) = target, type(target) != Kind.scenery else { return false }
+        return things[index].position.tile == player.tile
+    }
+
     func clearEffects() {
+        clearFlashes()
+        effects.removeAll()
+        particles.removeAll()
+        motion = Motion()
+    }
+
+    /// Clears everything but effects and particles, which end by themselves.
+    func clearFlashes() {
         fired = false
         hurt = false
         actorFrame.removeAll()
-        effects.removeAll()
         shake = false
-        particles = nil
     }
 
     func effect(_ id: Int, tile: Int) {
+        if (0..<1024).contains(tile) { effect(id, at: .center(tile)) }
+    }
+
+    func effect(_ id: Int, at spot: Point, glows: Bool = false, delay: Int = 0) {
         let sprites = [0, 180, 183, 0, 181, 182, 184, 185, 186, 187, 188, 189, 190, 191]
-        guard sprites.indices.contains(id), sprites[id] > 0, (0..<1024).contains(tile) else { return }
-        effects.append(Thing(x: tile % 32 * 64 + 32, y: tile / 32 * 64 + 32, info: sprites[id]))
+        guard sprites.indices.contains(id), sprites[id] > 0 else { return }
+        effects.append(Effect(thing: Thing(x: spot.x, y: spot.y, info: sprites[id]), start: clock() + delay, glows: glows))
         if id == 1 || id == 4 { shake = true }
         if id == 1 { play(5061) }
         if id == 2 { play(5066) }
-    }
-
-    func kill(_ index: Int) {
-        let monster = world.things[index]
-        guard let stats = monster.stats, let type = monster.definition?.subtype else { return }
-        world.things[index].dead = true
-        player.gain(stats.experience)
-        drop(from: monster, type: type)
-    }
-
-    func blast(at tile: Int, damage: Int, large: Bool) {
-        effect(large ? 4 : 1, tile: tile)
-        func amount(_ target: Int) -> Int {
-            let dx = abs(tile % 32 - target % 32)
-            let dy = abs(tile / 32 - target / 32)
-            let radius = max(dx, dy)
-            if radius == 0 || radius > (large ? 2 : 1) { return 0 }
-            return radius == 2 || (!large && dx + dy == 2) ? damage / 2 : damage
-        }
-        let selfDamage = amount(player.tile)
-        if selfDamage > 0 {
-            player.stats.hurt(selfDamage / 2, selfDamage - selfDamage / 2)
-            hurt = true
-        }
-        for index in world.things.indices where world.things[index].solid && world.things[index].stats != nil {
-            let hit = amount(world.things[index].tile)
-            guard hit > 0 else { continue }
-            world.things[index].stats?.hurt(hit / 2, hit - hit / 2)
-            if world.things[index].stats?.health == 0 { kill(index) }
-        }
-    }
-
-    func drop(from monster: Thing, type: Int) {
-        guard ![1, 12, 13].contains(type), Int.random(in: 0...255) >= 51 else { return }
-        let roll = Int.random(in: 0...255)
-        let item: (Int, Int)
-        if Bool.random() {
-            item = (3, roll < 115 ? 20 : roll < 230 ? 21 : 22)
-        } else {
-            switch type {
-            case 0, 2: item = (6, type == 0 && roll < 32 ? 2 : 1)
-            case 6: item = (4, roll < 15 ? 26 : 25)
-            case 7, 10: item = (3, 23)
-            case 8: item = (6, 3)
-            case 9: item = (6, 4)
-            case 11: item = (16, roll < 32 ? 4 : 2)
-            default: return
-            }
-        }
-        guard let entry = resources.definitions.first(where: {
-            $0.value.type == item.0 && $0.value.subtype == item.1
-        }) else { return }
-        world.things.append(Thing(x: monster.x, y: monster.y, info: entry.key, definition: entry.value))
-    }
-
-    func spawnMonster() {
-        if let index = world.portalMonster, !world.things[index].dead { return }
-        if world.spawnDelay > 0 {
-            world.spawnDelay -= 1
-            return
-        }
-        let candidates = world.things.indices.filter {
-            let thing = world.things[$0]
-            return thing.stats != nil && thing.solid && !thing.active
-        }
-        guard let index = candidates.randomElement() else {
-            world.portal = false
-            return
-        }
-        guard let tile = [496, 495, 497].first(where: { $0 != player.tile && !occupied($0) }) else { return }
-        world.things[index].x = tile % 32 * 64 + 32
-        world.things[index].y = tile / 32 * 64 + 32
-        world.things[index].active = true
-        effect(2, tile: tile)
-        world.portalMonster = index
-        world.spawnDelay = Int.random(in: 1...4)
-        session.message = "Portal spawns \(world.things[index].definition?.name ?? "")!"
-    }
-
-    func advance() {
-        player.turns += 1
-        player.berserk = max(0, player.berserk - 1)
-        if world.portal { spawnMonster() }
-        let origin = player.tile
-        guard world.things.contains(where: { $0.stats != nil && $0.solid }) else { return }
-        let barriers = Set(world.walls.compactMap { line in
-            (line.door || resources.definitions[305 + line.texture] != nil) && !line.open ? line.tile : nil
-        })
-        let passable = Set(world.walls.filter(\.open).map(\.tile))
-        var distance = [Int](repeating: -1, count: 1024)
-        distance[origin] = 0
-        var queue = [origin]
-        var cursor = 0
-        while cursor < queue.count {
-            let tile = queue[cursor]
-            cursor += 1
-            guard distance[tile] < 8 else { continue }
-            for direction in 0..<4 {
-                guard let next = neighbor(tile, direction), distance[next] < 0, !barriers.contains(next),
-                      world.blocks[next] & 1 == 0 || passable.contains(next) else { continue }
-                distance[next] = distance[tile] + 1
-                queue.append(next)
-            }
-        }
-        for index in world.things.indices {
-            let monster = world.things[index]
-            guard monster.solid, let stats = monster.stats, let type = monster.definition?.subtype,
-                  distance.indices.contains(monster.tile), distance[monster.tile] > 0 else { continue }
-            let steps = distance[monster.tile]
-            let aligned = origin % 32 == monster.tile % 32 || origin / 32 == monster.tile / 32
-            let direct = abs(origin % 32 - monster.tile % 32) + abs(origin / 32 - monster.tile / 32)
-            let sight = aligned && steps == direct
-            guard monster.active || sight else { continue }
-            world.things[index].active = true
-            let weapon = Weapon.all[Weapon.attacks[2 * type + monster.attackIndex]]
-            if sight && steps <= 1 + weapon.range {
-                let before = player.stats
-                let damage = weapon.attack(from: stats, to: &player.stats, distance: steps,
-                                           type: -1, count: Weapon.bursts[type])
-                actorFrame[index] = 1
-                if damage > 0 {
-                    if player.weapon >= 9 && player.ammo[5] > 0 {
-                        player.stats = before
-                        player.ammo[5] = max(0, player.ammo[5] - damage)
-                        if player.ammo[5] == 0 {
-                            player.weapons &= ~0xe00
-                            player.changeWeapon(1)
-                        }
-                    }
-                    play(5055)
-                    hurt = true
-                    session.message = "\(monster.definition?.name ?? "") hits for \(damage)"
-                }
-                if player.stats.health == 0 { return }
-            } else {
-                for direction in 0..<4 {
-                    guard let next = neighbor(monster.tile, direction), next != origin,
-                          distance[next] == steps - 1, !occupied(next) else { continue }
-                    world.things[index].x = next % 32 * 64 + 32
-                    world.things[index].y = next / 32 * 64 + 32
-                    break
-                }
-            }
-        }
     }
 }

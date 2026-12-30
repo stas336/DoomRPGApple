@@ -13,6 +13,8 @@ enum DataError: LocalizedError {
     }
 }
 
+func rgb(_ red: Int, _ green: Int, _ blue: Int) -> UInt32 { UInt32(red << 16 | green << 8 | blue) }
+
 struct Reader {
     let bytes: [UInt8]
     let name: String
@@ -41,6 +43,13 @@ struct Reader {
     mutating func byte() throws -> Int { try number(1) }
     mutating func short() throws -> Int { try number(2) }
     mutating func int() throws -> Int { try number(4) }
+
+    mutating func color() throws -> UInt32 { try rgb(byte(), byte(), byte()) }
+
+    /// Reads a list that starts with its length.
+    mutating func list<T>(_ read: (inout Reader) throws -> T) throws -> [T] {
+        try (0..<short()).map { _ in try read(&self) }
+    }
 
     mutating func string(_ count: Int) throws -> String {
         String(decoding: try take(count).prefix { $0 != 0 }, as: UTF8.self)

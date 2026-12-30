@@ -140,8 +140,10 @@ run_tests() (
         CODE_SIGNING_ALLOWED=NO build
     verify_binary "$tests_dir/DerivedData/Build/Products/Release-iphonesimulator/DoomRPG.app/DoomRPG" IOSSIMULATOR
     xcrun swiftc -parse-as-library -module-cache-path "$tests_dir/ModuleCache" \
-        DoomRPG/Archive.swift DoomRPG/Combat.swift DoomRPG/Events.swift DoomRPG/Game.swift \
-        DoomRPG/Renderer.swift DoomRPG/Resources.swift Tests/EngineTests.swift -o "$work_dir/tests"
+        DoomRPG/Archive.swift DoomRPG/Cheats.swift DoomRPG/Cinema.swift DoomRPG/Combat.swift \
+        DoomRPG/Events.swift DoomRPG/Game.swift DoomRPG/Monsters.swift DoomRPG/Particles.swift DoomRPG/Player.swift \
+        DoomRPG/Renderer.swift DoomRPG/Resources.swift DoomRPG/Story.swift \
+        Tests/EngineTests.swift -o "$work_dir/tests"
     python3 Tests/fixture.py "$work_dir/fixture.zip"
     "$work_dir/tests" "$work_dir/fixture.zip"
 )

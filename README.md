@@ -14,6 +14,12 @@ The game data is supplied separately. Use the converted **DoomRPG.zip** expected
 
 Use the on-screen arrows to move and turn, **Use** to interact or fire, and the chevrons to change weapons. **Pass turn** lets enemies act. The keyboard uses the original bindings listed below, with **I** for inventory and **Space** as an additional action key.
 
+The original cheat codes work in the pause menu: `3666` opens the debug menu, `3366` runs the benchmark, `43629` gives health and armor, and `4332` gives weapons and ammo.
+
+## Music
+
+The MIDI music plays with the GeneralUser GS SoundFont in `DoomRPG/gm.sf2`.
+
 ## Builds and releases
 
 On an Apple silicon Mac with Xcode and Python 3, run `./build.sh test` to build for the iOS simulator and run the headless engine tests with generated data. Run `./build.sh packages` to build and verify three packages in `.build/release/`. Pass a directory to change the output location.
@@ -29,7 +35,7 @@ To publish a versioned release, run the [Release workflow](.github/workflows/rel
 
 ## Port status
 
-The Swift version implements the first-person view, turn-based combat, inventory, shops, automap, map scripts, WAV effects, and local saves. It uses a new SwiftUI interface and JSON saves. Monster behavior, special encounters, and visual effects are simplified. MIDI playback, the original cinematic sequences, and the debug menu are pending. The original campaign needs verification with the game data archive.
+The Swift version implements the first-person view, turn-based combat, inventory, shops, automap, map scripts, WAV effects, and local saves. It uses a new SwiftUI interface and JSON saves. Combat, monster behavior, and special encounters follow the C sources. The original story scenes, credits, particle effects, statistics, and debug menu are included. The original campaign needs verification with the game data archive.
 
 ---
 
